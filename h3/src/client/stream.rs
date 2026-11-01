@@ -6,11 +6,11 @@ use quic::StreamId;
 use tracing::instrument;
 
 use crate::{
+    client::{PromisedPush, RecvEvent},
     connection::{self},
     error::{
-        connection_error_creators::{CloseStream, HandleFrameStreamErrorOnRequestStream},
-        internal_error::InternalConnectionError,
-        Code, StreamError,
+        connection_error_creators::CloseStream, internal_error::InternalConnectionError, Code,
+        StreamError,
     },
     proto::{frame::Frame, headers::Header},
     qpack,
@@ -97,9 +97,8 @@ where
     /// [`recv_data()`]: #method.recv_data
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn recv_response(&mut self) -> Result<Response<()>, StreamError> {
-        let mut frame = future::poll_fn(|cx| self.inner.stream.poll_next(cx))
-            .await
-            .map_err(|e| self.handle_frame_stream_error_on_request_stream(e))?
+        let frame = future::poll_fn(|cx| self.inner.poll_next_frame(cx))
+            .await?
             .ok_or_else(|| {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
                 //# Receipt of an invalid sequence of frames MUST be treated as a
@@ -123,13 +122,21 @@ where
         //# mismatch, it MUST respond with a connection error of type
         //# H3_GENERAL_PROTOCOL_ERROR.
 
-        let decoded = if let Frame::Headers(ref mut encoded) = frame {
-            match qpack::decode_stateless(encoded, self.inner.max_field_section_size) {
+        let decoded = if let Frame::Headers(ref encoded) = frame {
+            let stream_id = self.inner.stream.id().into_inner();
+            let max_size = self.inner.max_field_section_size;
+            let decoded = future::poll_fn(|cx| {
+                self.inner
+                    .conn_state
+                    .poll_decode(cx, stream_id, encoded, max_size)
+            })
+            .await;
+            match decoded {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
                 //# An HTTP/3 implementation MAY impose a limit on the maximum size of
                 //# the message header it will accept on an individual HTTP message.
                 Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
-                    self.inner.stop_sending(Code::H3_REQUEST_CANCELLED);
+                    self.inner.stop_sending(Code::H3_EXCESSIVE_LOAD);
                     return Err(StreamError::HeaderTooBig {
                         actual_size: cancel_size,
                         max_size: self.inner.max_field_section_size,
@@ -159,6 +166,12 @@ where
         };
 
         let qpack::Decoded { fields, .. } = decoded;
+        // Pseudo-header names (`:status`) aren't header names, so this lists the regular
+        // fields.
+        let order = fields
+            .iter()
+            .filter_map(|field| http::HeaderName::from_bytes(&field.name).ok())
+            .collect();
 
         let (status, headers) = Header::try_from(fields)
             .map_err(|_e| {
@@ -180,6 +193,7 @@ where
         *resp.status_mut() = status;
         *resp.headers_mut() = headers;
         *resp.version_mut() = http::Version::HTTP_3;
+        resp.extensions_mut().insert(crate::ext::HeaderOrder(order));
 
         Ok(resp)
     }
@@ -199,6 +213,23 @@ where
         self.inner.poll_recv_data(cx)
     }
 
+    /// Receive some of the response body, or a PUSH_PROMISE delivered to this client
+    /// ([`super::Builder::deliver_pushes`]) where it stood among the body's DATA frames; its
+    /// pushed response comes through [`super::Connection::subscribe_pushes`] under the same
+    /// push ID. `None` once the body ended (trailers may follow).
+    pub fn poll_recv_event(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<RecvEvent<impl Buf>>, StreamError>> {
+        self.inner.poll_recv_event(cx)
+    }
+
+    /// The promises delivered to this client that [`Self::recv_response`] decoded ahead of
+    /// the response HEADERS, in wire order; taken once.
+    pub fn take_promises(&mut self) -> Vec<PromisedPush> {
+        self.inner.take_promises()
+    }
+
     /// Receive an optional set of trailers for the response.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn recv_trailers(&mut self) -> Result<Option<HeaderMap>, StreamError> {
@@ -214,8 +245,20 @@ where
         let res = self.inner.poll_recv_trailers(cx);
         if let Poll::Ready(Err(e)) = &res {
             if let StreamError::HeaderTooBig { .. } = e {
-                self.inner.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+                self.inner.stream.stop_sending(Code::H3_EXCESSIVE_LOAD);
             }
+        }
+        res
+    }
+
+    /// [`RequestStream::poll_recv_trailers`], with the trailer fields' order.
+    pub fn poll_recv_trailers_with_order(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<(HeaderMap, crate::ext::HeaderOrder)>, StreamError>> {
+        let res = self.inner.poll_recv_trailers_with_order(cx);
+        if let Poll::Ready(Err(StreamError::HeaderTooBig { .. })) = &res {
+            self.inner.stream.stop_sending(Code::H3_EXCESSIVE_LOAD);
         }
         res
     }
@@ -226,6 +269,35 @@ where
         // TODO take by value to prevent any further call as this request is cancelled
         // rename `cancel()` ?
         self.inner.stream.stop_sending(error_code)
+    }
+
+    /// Tell the server to stop sending as [`Self::stop_sending`] does, then wait for how it ends
+    /// the response stream: `Some` with the code it reset the stream with, `None` if it sent all
+    /// of it (or all of it was read). A relay learns which code to end the stream it relays this
+    /// one to with.
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub async fn stop_and_await_end(
+        &mut self,
+        error_code: Code,
+    ) -> Result<Option<Code>, StreamError> {
+        future::poll_fn(|cx| self.poll_stop_and_await_end(cx, error_code)).await
+    }
+
+    /// Poll [`Self::stop_and_await_end`]: the first call stops the stream
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub fn poll_stop_and_await_end(
+        &mut self,
+        cx: &mut Context<'_>,
+        error_code: Code,
+    ) -> Poll<Result<Option<Code>, StreamError>> {
+        self.inner
+            .stream
+            .poll_stop_and_await_end(cx, error_code)
+            .map(|ended| {
+                ended
+                    .map(|code| code.map(Code::from))
+                    .map_err(|error| self.handle_quic_stream_error(error))
+            })
     }
 
     /// Returns the underlying stream id
@@ -239,6 +311,12 @@ where
     S: quic::SendStream<B>,
     B: Buf,
 {
+    /// Writes the HEADERS [`super::SendRequest::queue_request`] queued, if not written yet.
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub async fn flush(&mut self) -> Result<(), StreamError> {
+        self.inner.flush().await
+    }
+
     /// Send some data on the request body.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn send_data(&mut self, buf: B) -> Result<(), StreamError> {
@@ -252,12 +330,30 @@ where
         self.inner.stop_stream(error_code);
     }
 
+    /// Stop a stream with an error code, the data sent so far still delivered: with
+    /// RESET_STREAM_AT, where the peer can receive it
+    pub fn stop_stream_at_sent(&mut self, error_code: Code) {
+        self.inner.stop_stream_at_sent(error_code);
+    }
+
     /// Send a set of trailers to end the request.
     ///
     /// [`RequestStream::finish()`] must be called to finalize a request.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn send_trailers(&mut self, trailers: HeaderMap) -> Result<(), StreamError> {
         self.inner.send_trailers(trailers).await
+    }
+
+    /// Send a set of trailers to end the request, their fields in `order`.
+    ///
+    /// [`RequestStream::finish()`] must be called to finalize a request.
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub async fn send_trailers_with_order(
+        &mut self,
+        trailers: HeaderMap,
+        order: crate::ext::HeaderOrder,
+    ) -> Result<(), StreamError> {
+        self.inner.send_trailers_with_order(trailers, order).await
     }
 
     /// End the request without trailers.

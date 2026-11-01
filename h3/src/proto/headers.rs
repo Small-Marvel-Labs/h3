@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     convert::TryFrom,
     fmt,
     iter::{IntoIterator, Iterator},
@@ -11,13 +12,20 @@ use http::{
     Extensions, HeaderMap, Method, StatusCode,
 };
 
-use crate::{ext::Protocol, qpack::HeaderField};
+use crate::{
+    ext::{HeaderOrder, Protocol, PseudoOrder},
+    qpack::HeaderField,
+};
 
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq, Clone))]
 pub struct Header {
     pseudo: Pseudo,
     fields: HeaderMap,
+    /// The fields' names in the order to encode them in
+    order: HeaderOrder,
+    /// The pseudo-header fields' names in the order received or to encode them in
+    pseudo_order: PseudoOrder,
 }
 
 #[allow(clippy::len_without_is_empty)]
@@ -35,6 +43,8 @@ impl Header {
             _ => Ok(Self {
                 pseudo: Pseudo::request(method, uri, ext),
                 fields,
+                order: HeaderOrder::default(),
+                pseudo_order: PseudoOrder::default(),
             }),
         }
     }
@@ -43,6 +53,8 @@ impl Header {
         Self {
             pseudo: Pseudo::response(status),
             fields,
+            order: HeaderOrder::default(),
+            pseudo_order: PseudoOrder::default(),
         }
     }
 
@@ -53,7 +65,24 @@ impl Header {
             //# sections.
             pseudo: Pseudo::default(),
             fields,
+            order: HeaderOrder::default(),
+            pseudo_order: PseudoOrder::default(),
         }
+    }
+
+    /// Encodes the fields in `order`.
+    pub fn set_order(&mut self, order: HeaderOrder) {
+        self.order = order;
+    }
+
+    /// Encodes the pseudo-header fields in `order`.
+    pub fn set_pseudo_order(&mut self, order: PseudoOrder) {
+        self.pseudo_order = order;
+    }
+
+    /// The order the pseudo-header fields were decoded in.
+    pub fn pseudo_order(&self) -> &PseudoOrder {
+        &self.pseudo_order
     }
 
     pub fn into_request_parts(
@@ -92,8 +121,15 @@ impl Header {
             (Some(_), Some(h)) => uri = uri.authority(h.as_bytes()),
         }
 
+        let method = self.pseudo.method.ok_or(HeaderError::MissingMethod)?;
+        // `:protocol` belongs to an extended CONNECT (RFC 8441 §4, RFC 9220 §3): on any other
+        // request it is malformed (RFC 9114 §4.3.1).
+        if self.pseudo.protocol.is_some() && method != Method::CONNECT {
+            return Err(HeaderError::ProtocolWithoutConnect);
+        }
+
         Ok((
-            self.pseudo.method.ok_or(HeaderError::MissingMethod)?,
+            method,
             // When empty host field is built into an uri it fails
             //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
             //# If these fields are present, they MUST NOT be
@@ -139,18 +175,52 @@ impl IntoIterator for Header {
     type Item = HeaderField;
     type IntoIter = HeaderIter;
     fn into_iter(self) -> Self::IntoIter {
+        // A `HeaderMap` can't hold repeats interleaved with other names, so fields in a
+        // recorded order are encoded from a list.
+        let (fields, ordered) = if self.order.0.is_empty() {
+            (self.fields, Vec::new())
+        } else {
+            let ordered = ordered_fields(&self.fields, &self.order.0);
+            (HeaderMap::new(), ordered)
+        };
         HeaderIter {
+            pseudo_order: self.pseudo_order.0.into_iter(),
             pseudo: Some(self.pseudo),
             last_header_name: None,
-            fields: self.fields.into_iter(),
+            fields: fields.into_iter(),
+            ordered: ordered.into_iter(),
         }
     }
 }
 
+/// `fields` in `order`, each listed name taking the next value of that name, then the
+/// values `order` doesn't list, in map order.
+fn ordered_fields(fields: &HeaderMap, order: &[HeaderName]) -> Vec<(HeaderName, HeaderValue)> {
+    let mut values = HashMap::new();
+    let mut out = Vec::with_capacity(fields.len());
+    for name in order {
+        let listed = values
+            .entry(name)
+            .or_insert_with_key(|name| fields.get_all(*name).iter());
+        if let Some(value) = listed.next() {
+            out.push((name.clone(), value.clone()));
+        }
+    }
+    for name in fields.keys() {
+        let rest = values
+            .remove(name)
+            .unwrap_or_else(|| fields.get_all(name).iter());
+        out.extend(rest.map(|value| (name.clone(), value.clone())));
+    }
+    out
+}
+
 pub struct HeaderIter {
+    pseudo_order: std::vec::IntoIter<&'static str>,
     pseudo: Option<Pseudo>,
     last_header_name: Option<HeaderName>,
     fields: header::IntoIter<HeaderValue>,
+    ordered: std::vec::IntoIter<(HeaderName, HeaderValue)>,
 }
 
 impl Iterator for HeaderIter {
@@ -161,6 +231,32 @@ impl Iterator for HeaderIter {
         //# All pseudo-header fields MUST appear in the header section before
         //# regular header fields.
         if let Some(ref mut pseudo) = self.pseudo {
+            for name in self.pseudo_order.by_ref() {
+                let field = match name {
+                    ":method" => pseudo.method.take().map(|m| (name, m.as_str()).into()),
+                    ":scheme" => pseudo
+                        .scheme
+                        .take()
+                        .map(|s| (name, s.as_str().as_bytes()).into()),
+                    ":authority" => pseudo
+                        .authority
+                        .take()
+                        .map(|a| (name, a.as_str().as_bytes()).into()),
+                    ":path" => pseudo
+                        .path
+                        .take()
+                        .map(|p| (name, p.as_str().as_bytes()).into()),
+                    ":protocol" => pseudo
+                        .protocol
+                        .take()
+                        .map(|p| (name, p.as_str().as_bytes()).into()),
+                    _ => None,
+                };
+                if field.is_some() {
+                    return field;
+                }
+            }
+
             if let Some(method) = pseudo.method.take() {
                 return Some((":method", method.as_str()).into());
             }
@@ -197,32 +293,40 @@ impl Iterator for HeaderIter {
             }
         }
 
-        None
+        self.ordered
+            .next()
+            .map(|(name, value)| (name.as_str(), value.as_bytes()).into())
     }
 }
 
 impl TryFrom<Vec<HeaderField>> for Header {
     type Error = HeaderError;
     fn try_from(headers: Vec<HeaderField>) -> Result<Self, Self::Error> {
-        let mut fields = HeaderMap::with_capacity(headers.len());
+        let mut fields = HeaderMap::try_with_capacity(headers.len())
+            .map_err(|_| HeaderError::TooManyFields(headers.len()))?;
         let mut pseudo = Pseudo::default();
+        let mut pseudo_order = Vec::new();
 
         for field in headers.into_iter() {
             let (name, value) = field.into_inner();
             match Field::parse(name, value)? {
                 Field::Method(m) => {
+                    pseudo_order.push(":method");
                     pseudo.method = Some(m);
                     pseudo.len += 1;
                 }
                 Field::Scheme(s) => {
+                    pseudo_order.push(":scheme");
                     pseudo.scheme = Some(s);
                     pseudo.len += 1;
                 }
                 Field::Authority(a) => {
+                    pseudo_order.push(":authority");
                     pseudo.authority = Some(a);
                     pseudo.len += 1;
                 }
                 Field::Path(p) => {
+                    pseudo_order.push(":path");
                     pseudo.path = Some(p);
                     pseudo.len += 1;
                 }
@@ -234,13 +338,19 @@ impl TryFrom<Vec<HeaderField>> for Header {
                     fields.append(n, v);
                 }
                 Field::Protocol(p) => {
+                    pseudo_order.push(":protocol");
                     pseudo.protocol = Some(p);
                     pseudo.len += 1;
                 }
             }
         }
 
-        Ok(Header { pseudo, fields })
+        Ok(Header {
+            pseudo,
+            fields,
+            order: HeaderOrder::default(),
+            pseudo_order: PseudoOrder(pseudo_order),
+        })
     }
 }
 
@@ -378,7 +488,7 @@ impl Pseudo {
         //
         // See: [https://www.rfc-editor.org/rfc/rfc8441#section-4]
         let protocol = if method == Method::CONNECT {
-            ext.get::<Protocol>().copied()
+            ext.get::<Protocol>().cloned()
         } else {
             None
         };
@@ -438,6 +548,9 @@ pub enum HeaderError {
     MissingStatus,
     MissingAuthority,
     ContradictedAuthority,
+    ProtocolWithoutConnect,
+    /// More field lines than a [`HeaderMap`] holds
+    TooManyFields(usize),
 }
 
 impl HeaderError {
@@ -474,6 +587,15 @@ impl fmt::Display for HeaderError {
             HeaderError::MissingAuthority => write!(f, "missing authority"),
             HeaderError::ContradictedAuthority => {
                 write!(f, "uri and authority field are in contradiction")
+            }
+            HeaderError::ProtocolWithoutConnect => {
+                write!(
+                    f,
+                    ":protocol pseudo-header on a request whose method is not CONNECT"
+                )
+            }
+            HeaderError::TooManyFields(count) => {
+                write!(f, "{count} field lines, more than a header map holds")
             }
         }
     }
@@ -632,6 +754,38 @@ mod tests {
                 name: std::borrow::Cow::Borrowed(b"other-header"),
                 value: std::borrow::Cow::Borrowed(b"other-header-value")
             },]
+        );
+    }
+
+    #[test]
+    fn ordered_fields_take_listed_values_then_the_rest() {
+        let mut fields = HeaderMap::new();
+        for (name, value) in [
+            ("x", "1"),
+            ("y", "a"),
+            ("x", "2"),
+            ("x", "3"),
+            ("z", "q"),
+            ("y", "b"),
+        ] {
+            fields.append(name, HeaderValue::from_static(value));
+        }
+        let order = ["y", "x", "w", "x", "y", "y"].map(HeaderName::from_static);
+        let fields: Vec<_> = ordered_fields(&fields, &order)
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("y", "a"),
+                ("x", "1"),
+                ("x", "2"),
+                ("y", "b"),
+                ("x", "3"),
+                ("z", "q")
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
         );
     }
 }

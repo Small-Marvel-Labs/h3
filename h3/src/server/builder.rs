@@ -81,6 +81,88 @@ impl Builder {
     #[inline]
     pub fn send_grease(&mut self, value: bool) -> &mut Self {
         self.config.send_grease = value;
+        self.config.send_grease_frame = value;
+        self.config.send_grease_stream = value;
+        self
+    }
+
+    /// Send these (identifier, value) pairs, in this order, as the SETTINGS frame instead of
+    /// the generated ones, honouring what they carry as
+    /// [`crate::client::Builder::raw_settings`] does.
+    pub fn raw_settings(&mut self, settings: impl IntoIterator<Item = (u64, u64)>) -> &mut Self {
+        self.config.raw_settings = Some(settings.into_iter().collect());
+        self
+    }
+
+    /// Send these frames on the control stream after SETTINGS, in this order, as
+    /// [`crate::client::Builder::control_frames`] does.
+    pub fn control_frames(
+        &mut self,
+        frames: impl IntoIterator<Item = crate::ext::ControlFrame>,
+    ) -> &mut Self {
+        self.config.control_frames = frames.into_iter().collect();
+        self
+    }
+
+    /// Whether [`Connection::accept`] ends (`Ok(None)`, sending a last GOAWAY) once the client
+    /// sent GOAWAY, or a GOAWAY sent rejected a request, and the requests in flight completed.
+    /// With `false` it ends only with the connection, which a GOAWAY then leaves open for the
+    /// application to close, as a proxy relaying its peers' GOAWAY frames does. `true` by
+    /// default.
+    pub fn end_after_goaway(&mut self, value: bool) -> &mut Self {
+        self.config.end_after_goaway = value;
+        self
+    }
+
+    /// Advertise SETTINGS_QPACK_MAX_TABLE_CAPACITY: above 0, field sections are decoded with a
+    /// QPACK dynamic table of up to this many bytes, built from the peer's encoder stream, and
+    /// acknowledged on the decoder stream. 0 (the default) decodes without one, as before.
+    ///
+    /// The connection must be driven (polled) for the encoder stream to be read.
+    pub fn qpack_max_table_capacity(&mut self, value: u64) -> &mut Self {
+        self.config.settings.qpack_max_table_capacity = value;
+        self
+    }
+
+    /// Advertise SETTINGS_QPACK_BLOCKED_STREAMS: how many streams may wait for the QPACK encoder
+    /// instructions their field sections depend on. More is a QPACK_DECOMPRESSION_FAILED
+    /// connection error.
+    pub fn qpack_blocked_streams(&mut self, value: u64) -> &mut Self {
+        self.config.settings.qpack_blocked_streams = value;
+        self
+    }
+
+    /// Encode field sections with the peer's QPACK dynamic table: once its SETTINGS allow a
+    /// capacity above 0, send Set Dynamic Table Capacity with the smaller of that and
+    /// `capacity`, then insert fields on the encoder stream and reference them, within the
+    /// peer's blocked-streams limit, and read its decoder stream. 0 (the default) encodes
+    /// without a dynamic table, as before.
+    ///
+    /// A field without an exact static-table match is referenced if an identical entry exists,
+    /// else inserted (unless it takes more than half the capacity, or is `:path`,
+    /// `content-length`, `date`, `etag`, `last-modified`, `if-modified-since`, `if-none-match`,
+    /// `authorization` or `proxy-authorization`) and referenced, else sent as a literal with a
+    /// static or dynamic name reference when one exists. Strings are Huffman-encoded. Entries
+    /// are evicted oldest first, only once acknowledged and unreferenced.
+    ///
+    /// The connection must be driven (polled) for the encoder stream to be written.
+    pub fn qpack_encoder_capacity(&mut self, capacity: u64) -> &mut Self {
+        self.config.qpack_encoder_capacity = capacity;
+        self
+    }
+
+    /// Open the QPACK decoder stream before the encoder stream, as Chrome does, so it takes
+    /// the lower stream ID. By default the encoder stream is opened first.
+    pub fn qpack_decoder_stream_first(&mut self, enabled: bool) -> &mut Self {
+        self.config.qpack_decoder_stream_first = enabled;
+        self
+    }
+
+    /// Write each QPACK stream's type only with its first instruction, as Chrome does, so a
+    /// stream that never carries one is never seen by the peer. By default both stream types
+    /// are written right after SETTINGS.
+    pub fn qpack_lazy_stream_types(&mut self, enabled: bool) -> &mut Self {
+        self.config.qpack_lazy_stream_types = enabled;
         self
     }
 
@@ -130,10 +212,16 @@ impl Builder {
     {
         let (sender, receiver) = mpsc::unbounded_channel();
         let shared = SharedState::default();
+        let mut config = self.config.clone();
+        if let Some(raw) = &config.raw_settings {
+            config.settings = raw.into();
+        }
+        config.settings.bound_field_section();
+        let max_field_section_size = config.settings.max_field_section_size;
 
         Ok(Connection {
-            inner: ConnectionInner::new(conn, Arc::new(shared), self.config).await?,
-            max_field_section_size: self.config.settings.max_field_section_size,
+            inner: ConnectionInner::new(conn, Arc::new(shared), config).await?,
+            max_field_section_size,
             request_end_send: sender,
             request_end_recv: receiver,
             ongoing_streams: HashSet::new(),

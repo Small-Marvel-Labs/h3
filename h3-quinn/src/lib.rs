@@ -26,7 +26,6 @@ use h3::{
     error::Code,
     quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf},
 };
-use tokio_util::sync::ReusableBoxFuture;
 
 #[cfg(feature = "tracing")]
 use tracing::instrument;
@@ -42,10 +41,12 @@ type BoxStreamSync<'a, T> = Pin<Box<dyn Stream<Item = T> + Sync + Send + 'a>>;
 /// Implements a [`quic::Connection`] backed by a [`quinn::Connection`].
 pub struct Connection {
     conn: quinn::Connection,
+    stopped_hook: Option<StoppedHook>,
     incoming_bi: BoxStreamSync<'static, <AcceptBi<'static> as Future>::Output>,
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     incoming_uni: BoxStreamSync<'static, <AcceptUni<'static> as Future>::Output>,
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
+    replayed_uni: std::collections::VecDeque<RecvStream>,
 }
 
 impl Connection {
@@ -61,9 +62,73 @@ impl Connection {
                 Some((conn.accept_uni().await, conn))
             })),
             opening_uni: None,
+            stopped_hook: None,
+            replayed_uni: Default::default(),
         }
     }
+
+    /// Like [`Connection::new`] for a connection whose unidirectional streams `streams` the
+    /// caller accepted and began reading: they are accepted first, in this order, each
+    /// reading the bytes the caller read from it before the rest.
+    pub fn with_accepted_uni(
+        conn: quinn::Connection,
+        streams: impl IntoIterator<Item = (quinn::RecvStream, Bytes)>,
+    ) -> Self {
+        Self {
+            replayed_uni: streams
+                .into_iter()
+                .map(|(stream, read)| RecvStream {
+                    read: (!read.is_empty()).then_some(read),
+                    ..RecvStream::new(stream)
+                })
+                .collect(),
+            ..Self::new(conn)
+        }
+    }
+
+    /// For a connection sending early data: the peer's unidirectional streams are accepted
+    /// only once `accepted` resolves `true`, so those of a peer that rejected the early data
+    /// are left to the connection that replaces this one.
+    pub fn accepting_uni_after(
+        mut self,
+        accepted: impl Future<Output = bool> + Send + Sync + 'static,
+    ) -> Self {
+        let conn = self.conn.clone();
+        self.incoming_uni = Box::pin(stream::once(accepted).flat_map(move |accepted| {
+            stream::unfold(conn.clone(), move |conn| async move {
+                let incoming = match accepted {
+                    true => conn.accept_uni().await,
+                    false => Err(conn.closed().await),
+                };
+                Some((incoming, conn))
+            })
+        }));
+        self
+    }
+
+    /// Like [`Connection::new`], calling `hook` with each accepted bidirectional
+    /// stream's ID and a future resolving when the peer stops reading that stream
+    /// (see [`quinn::SendStream::stopped`]), so a server can cancel the work behind a
+    /// request its client abandoned.
+    pub fn with_stopped_hook(conn: quinn::Connection, hook: StoppedHook) -> Self {
+        Self::new(conn).on_stopped(hook)
+    }
+
+    /// Calls `hook` with each bidirectional stream this connection accepts or opens and each
+    /// unidirectional stream it opens (its [`OpenStreams`] included, so a push stream's), as
+    /// [`Connection::with_stopped_hook`] does.
+    pub fn on_stopped(mut self, hook: StoppedHook) -> Self {
+        self.stopped_hook = Some(hook);
+        self
+    }
 }
+
+/// The future passed to a [`StoppedHook`]: [`quinn::SendStream::stopped`]'s output.
+pub type StoppedFuture =
+    Pin<Box<dyn Future<Output = Result<Option<VarInt>, quinn::StoppedError>> + Send + Sync>>;
+
+/// See [`Connection::with_stopped_hook`].
+pub type StoppedHook = Arc<dyn Fn(quinn::StreamId, StoppedFuture) + Send + Sync>;
 
 impl<B> quic::Connection<B> for Connection
 where
@@ -80,6 +145,9 @@ where
         let (send, recv) = ready!(self.incoming_bi.poll_next_unpin(cx))
             .expect("self.incoming_bi BoxStream never returns None")
             .map_err(|e| convert_connection_error(e))?;
+        if let Some(hook) = &self.stopped_hook {
+            hook(send.id(), Box::pin(send.stopped()));
+        }
         Poll::Ready(Ok(Self::BidiStream {
             send: Self::SendStream::new(send),
             recv: Self::RecvStream::new(recv),
@@ -91,6 +159,9 @@ where
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
+        if let Some(recv) = self.replayed_uni.pop_front() {
+            return Poll::Ready(Ok(recv));
+        }
         let recv = ready!(self.incoming_uni.poll_next_unpin(cx))
             .expect("self.incoming_uni BoxStream never returns None")
             .map_err(|e| convert_connection_error(e))?;
@@ -100,6 +171,7 @@ where
     fn opener(&self) -> Self::OpenStreams {
         OpenStreams {
             conn: self.conn.clone(),
+            stopped_hook: self.stopped_hook.clone(),
             opening_bi: None,
             opening_uni: None,
         }
@@ -148,6 +220,9 @@ where
             .map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
                 connection_error: convert_connection_error(e),
             })?;
+        if let Some(hook) = &self.stopped_hook {
+            hook(send.id(), Box::pin(send.stopped()));
+        }
         Poll::Ready(Ok(Self::BidiStream {
             send: Self::SendStream::new(send),
             recv: RecvStream::new(recv),
@@ -170,6 +245,9 @@ where
             .map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
                 connection_error: convert_connection_error(e),
             })?;
+        if let Some(hook) = &self.stopped_hook {
+            hook(send.id(), Box::pin(send.stopped()));
+        }
         Poll::Ready(Ok(Self::SendStream::new(send)))
     }
 
@@ -188,6 +266,7 @@ where
 /// [`quinn::OpenBi`], [`quinn::OpenUni`].
 pub struct OpenStreams {
     conn: quinn::Connection,
+    stopped_hook: Option<StoppedHook>,
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
 }
@@ -215,6 +294,9 @@ where
             .map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
                 connection_error: convert_connection_error(e),
             })?;
+        if let Some(hook) = &self.stopped_hook {
+            hook(send.id(), Box::pin(send.stopped()));
+        }
         Poll::Ready(Ok(Self::BidiStream {
             send: Self::SendStream::new(send),
             recv: RecvStream::new(recv),
@@ -237,6 +319,9 @@ where
             .map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
                 connection_error: convert_connection_error(e),
             })?;
+        if let Some(hook) = &self.stopped_hook {
+            hook(send.id(), Box::pin(send.stopped()));
+        }
         Poll::Ready(Ok(Self::SendStream::new(send)))
     }
 
@@ -253,6 +338,7 @@ impl Clone for OpenStreams {
     fn clone(&self) -> Self {
         Self {
             conn: self.conn.clone(),
+            stopped_hook: self.stopped_hook.clone(),
             opening_bi: None,
             opening_uni: None,
         }
@@ -297,6 +383,21 @@ impl<B: Buf> quic::RecvStream for BidiStream<B> {
         self.recv.stop_sending(error_code)
     }
 
+    fn poll_stop_and_await_end(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        error_code: u64,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        self.recv.poll_stop_and_await_end(cx, error_code)
+    }
+
+    fn poll_received_reset(
+        &mut self,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        self.recv.poll_received_reset(cx)
+    }
+
     fn recv_id(&self) -> StreamId {
         self.recv.recv_id()
     }
@@ -316,6 +417,10 @@ where
 
     fn reset(&mut self, reset_code: u64) {
         self.send.reset(reset_code)
+    }
+
+    fn reset_at_sent(&mut self, reset_code: u64) {
+        self.send.reset_at_sent(reset_code)
     }
 
     fn send_data<D: Into<WriteBuf<B>>>(&mut self, data: D) -> Result<(), StreamErrorIncoming> {
@@ -343,25 +448,20 @@ where
 ///
 /// Implements a [`quic::RecvStream`] backed by a [`quinn::RecvStream`].
 pub struct RecvStream {
-    stream: Option<quinn::RecvStream>,
-    read_chunk_fut: ReadChunkFuture,
+    stream: quinn::RecvStream,
+    /// Bytes read before this stream was handed over, returned first.
+    read: Option<Bytes>,
 }
-
-type ReadChunkFuture = ReusableBoxFuture<
-    'static,
-    (
-        quinn::RecvStream,
-        Result<Option<quinn::Chunk>, quinn::ReadError>,
-    ),
->;
 
 impl RecvStream {
     fn new(stream: quinn::RecvStream) -> Self {
-        Self {
-            stream: Some(stream),
-            // Should only allocate once the first time it's used
-            read_chunk_fut: ReusableBoxFuture::new(async { unreachable!() }),
-        }
+        Self { stream, read: None }
+    }
+
+    /// The quinn stream, with the bytes read before this stream was handed over that it
+    /// hasn't returned yet
+    pub fn into_inner(self) -> (Option<Bytes>, quinn::RecvStream) {
+        (self.read, self.stream)
     }
 }
 
@@ -373,15 +473,11 @@ impl quic::RecvStream for RecvStream {
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
-        if let Some(mut stream) = self.stream.take() {
-            self.read_chunk_fut.set(async move {
-                let chunk = stream.read_chunk(usize::MAX, true).await;
-                (stream, chunk)
-            })
-        };
-
-        let (stream, chunk) = ready!(self.read_chunk_fut.poll(cx));
-        self.stream = Some(stream);
+        if let Some(read) = self.read.take() {
+            return Poll::Ready(Ok(Some(read)));
+        }
+        // Polled in place, so the stream can be stopped while a read waits.
+        let chunk = ready!(self.stream.poll_read_chunk(cx, usize::MAX, true));
         Poll::Ready(Ok(chunk
             .map_err(|e| convert_read_error_to_stream_error(e))?
             .map(|c| c.bytes)))
@@ -390,15 +486,43 @@ impl quic::RecvStream for RecvStream {
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn stop_sending(&mut self, error_code: u64) {
         self.stream
-            .as_mut()
-            .unwrap()
             .stop(VarInt::from_u64(error_code).expect("invalid error_code"))
             .ok();
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    fn poll_stop_and_await_end(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        error_code: u64,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        let ended = ready!(self.stream.poll_stop_and_await_end(
+            cx,
+            VarInt::from_u64(error_code).expect("invalid error_code"),
+        ));
+        Poll::Ready(
+            ended
+                .map(|code| code.map(VarInt::into_inner))
+                .map_err(convert_reset_error),
+        )
+    }
+
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    fn poll_received_reset(
+        &mut self,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        let reset = ready!(std::pin::pin!(self.stream.received_reset()).poll(cx));
+        Poll::Ready(
+            reset
+                .map(|code| code.map(VarInt::into_inner))
+                .map_err(convert_reset_error),
+        )
+    }
+
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn recv_id(&self) -> StreamId {
-        let num: u64 = self.stream.as_ref().unwrap().id().into();
+        let num: u64 = self.stream.id().into();
 
         num.try_into().expect("invalid stream id")
     }
@@ -408,6 +532,14 @@ fn convert_read_error_to_stream_error(error: ReadError) -> StreamErrorIncoming {
     match error {
         ReadError::Reset(var_int) => StreamErrorIncoming::StreamTerminated {
             error_code: var_int.into_inner(),
+            reliable_size: 0,
+        },
+        ReadError::ResetAt {
+            error_code,
+            reliable_size,
+        } => StreamErrorIncoming::StreamTerminated {
+            error_code: error_code.into_inner(),
+            reliable_size,
         },
         ReadError::ConnectionLost(connection_error) => {
             StreamErrorIncoming::ConnectionErrorIncoming {
@@ -416,7 +548,18 @@ fn convert_read_error_to_stream_error(error: ReadError) -> StreamErrorIncoming {
         }
         error @ ReadError::ClosedStream => StreamErrorIncoming::Unknown(Box::new(error)),
         ReadError::IllegalOrderedRead => panic!("h3-quinn only performs ordered reads"),
-        error @ ReadError::ZeroRttRejected => StreamErrorIncoming::Unknown(Box::new(error)),
+        error @ ReadError::ZeroRttRejected => zero_rtt_rejected(error),
+    }
+}
+
+fn convert_reset_error(error: quinn::ResetError) -> StreamErrorIncoming {
+    match error {
+        quinn::ResetError::ConnectionLost(connection_error) => {
+            StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: convert_connection_error(connection_error),
+            }
+        }
+        error @ quinn::ResetError::ZeroRttRejected => zero_rtt_rejected(error),
     }
 }
 
@@ -424,15 +567,23 @@ fn convert_write_error_to_stream_error(error: quinn::WriteError) -> StreamErrorI
     match error {
         quinn::WriteError::Stopped(var_int) => StreamErrorIncoming::StreamTerminated {
             error_code: var_int.into_inner(),
+            reliable_size: 0,
         },
         quinn::WriteError::ConnectionLost(connection_error) => {
             StreamErrorIncoming::ConnectionErrorIncoming {
                 connection_error: convert_connection_error(connection_error),
             }
         }
-        error @ quinn::WriteError::ClosedStream | error @ quinn::WriteError::ZeroRttRejected => {
-            StreamErrorIncoming::Unknown(Box::new(error))
-        }
+        error @ quinn::WriteError::ClosedStream => StreamErrorIncoming::Unknown(Box::new(error)),
+        error @ quinn::WriteError::ZeroRttRejected => zero_rtt_rejected(error),
+    }
+}
+
+/// Early data the peer rejected ends the HTTP/3 connection sent in it, but not the QUIC
+/// connection, whose next HTTP/3 connection sends the requests again.
+fn zero_rtt_rejected(error: impl std::error::Error + Send + Sync + 'static) -> StreamErrorIncoming {
+    StreamErrorIncoming::ConnectionErrorIncoming {
+        connection_error: ConnectionErrorIncoming::Undefined(Arc::new(error)),
     }
 }
 
@@ -442,6 +593,8 @@ fn convert_write_error_to_stream_error(error: quinn::WriteError) -> StreamErrorI
 pub struct SendStream<B: Buf> {
     stream: quinn::SendStream,
     writing: Option<WriteBuf<B>>,
+    /// The bytes written to the stream
+    sent: u64,
 }
 
 impl<B> SendStream<B>
@@ -452,7 +605,13 @@ where
         Self {
             stream: stream,
             writing: None,
+            sent: 0,
         }
+    }
+
+    /// The quinn stream, once what was being written is: `None` while a write is pending
+    pub fn into_inner(self) -> Option<quinn::SendStream> {
+        self.writing.is_none().then_some(self.stream)
     }
 }
 
@@ -468,6 +627,7 @@ where
                 let written = ready!(stream.poll_write(cx, data.chunk()))
                     .map_err(|err| convert_write_error_to_stream_error(err))?;
                 data.advance(written);
+                self.sent += written as u64;
             }
         }
         // all data is written
@@ -492,6 +652,14 @@ where
         let _ = self
             .stream
             .reset(VarInt::from_u64(reset_code).unwrap_or(VarInt::MAX));
+    }
+
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    fn reset_at_sent(&mut self, reset_code: u64) {
+        let _ = self.stream.reset_at(
+            VarInt::from_u64(reset_code).unwrap_or(VarInt::MAX),
+            self.sent,
+        );
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
@@ -540,6 +708,7 @@ where
         match res {
             Ok(written) => {
                 buf.advance(written);
+                self.sent += written as u64;
                 Poll::Ready(Ok(written))
             }
             Err(err) => Poll::Ready(Err(convert_write_error_to_stream_error(err))),

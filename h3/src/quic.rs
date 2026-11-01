@@ -66,6 +66,9 @@ pub enum StreamErrorIncoming {
     StreamTerminated {
         /// Error code sent by the peer
         error_code: u64,
+        /// The reliable size of the peer's RESET_STREAM_AT: the stream's data before it was
+        /// delivered. 0 for a RESET_STREAM or a STOP_SENDING.
+        reliable_size: u64,
     },
     /// A unknown error occurred (not relevant to h3)
     ///
@@ -83,7 +86,7 @@ impl Display for StreamErrorIncoming {
             StreamErrorIncoming::ConnectionErrorIncoming { connection_error } => {
                 write!(f, "ConnectionError: {}", connection_error)
             }
-            StreamErrorIncoming::StreamTerminated { error_code } => {
+            StreamErrorIncoming::StreamTerminated { error_code, .. } => {
                 let error_code = Code::from(*error_code);
                 write!(f, "StreamClosed: {}", error_code)
             }
@@ -181,6 +184,13 @@ pub trait SendStream<B: Buf> {
     /// Send a QUIC reset code.
     fn reset(&mut self, reset_code: u64);
 
+    /// Send a QUIC reset code with RESET_STREAM_AT, whose reliable size is all of the data sent
+    /// so far: it is still delivered. A plain [`reset`](Self::reset) where the peer can't receive
+    /// RESET_STREAM_AT.
+    fn reset_at_sent(&mut self, reset_code: u64) {
+        self.reset(reset_code)
+    }
+
     /// Get QUIC send stream id
     fn send_id(&self) -> StreamId;
 }
@@ -215,6 +225,23 @@ pub trait RecvStream {
 
     /// Send a `STOP_SENDING` QUIC code.
     fn stop_sending(&mut self, error_code: u64);
+
+    /// Send a `STOP_SENDING` QUIC code as [`stop_sending`](Self::stop_sending) does on the first
+    /// call, then poll for how the peer ends the stream: `Some` with its reset's code, `None` if
+    /// it sent all of the stream (or all of it was read).
+    fn poll_stop_and_await_end(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        error_code: u64,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>>;
+
+    /// Poll for the peer resetting the stream (RESET_STREAM), reading none of its data: `Some`
+    /// with its code, `None` once it can't be reset any more (all of it was read, or it was
+    /// stopped). A RESET_STREAM_AT's comes as a read error once its reliable part was read.
+    fn poll_received_reset(
+        &mut self,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>>;
 
     /// Get QUIC send stream id
     fn recv_id(&self) -> StreamId;

@@ -6,7 +6,7 @@ use bytes::Buf;
 
 use crate::{
     connection::ConnectionInner,
-    frame::FrameStreamError,
+    frame::{FrameProtocolError, FrameStreamError},
     quic::{self, ConnectionErrorIncoming, StreamErrorIncoming},
     shared_state::ConnectionState,
 };
@@ -91,7 +91,7 @@ where
 }
 
 /// Converts a [`ErrorOrigin`] into a [`ConnectionError`] and sets self.handled_connection_error
-fn convert_to_connection_error(error: ErrorOrigin) -> ConnectionError {
+pub(crate) fn convert_to_connection_error(error: ErrorOrigin) -> ConnectionError {
     match error {
         ErrorOrigin::Internal(internal_error) => ConnectionError::Local {
             error: LocalError::Application {
@@ -122,8 +122,12 @@ pub trait CloseStream: ConnectionState {
                 let err = self.set_conn_error_and_wake(connection_error);
                 StreamError::ConnectionError(convert_to_connection_error(err))
             }
-            StreamErrorIncoming::StreamTerminated { error_code } => StreamError::RemoteTerminate {
+            StreamErrorIncoming::StreamTerminated {
+                error_code,
+                reliable_size,
+            } => StreamError::RemoteTerminate {
                 code: Code::from(error_code),
+                reliable_size,
             },
             StreamErrorIncoming::Unknown(custom_quic_impl_error) => {
                 StreamError::Undefined(custom_quic_impl_error)
@@ -194,6 +198,12 @@ where
     ) -> StreamError {
         match error {
             FrameStreamError::Quic(error) => self.handle_quic_stream_error(error),
+            FrameStreamError::Proto(FrameProtocolError::FieldSectionTooLarge { size, max }) => {
+                StreamError::HeaderTooBig {
+                    actual_size: size,
+                    max_size: max,
+                }
+            }
             FrameStreamError::Proto(frame_error) => self.handle_connection_error_on_stream(
                 InternalConnectionError::got_frame_error(frame_error),
             ),

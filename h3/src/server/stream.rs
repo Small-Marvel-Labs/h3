@@ -27,8 +27,11 @@ use http::{response, HeaderMap, Response};
 use quic::StreamId;
 
 use crate::{
-    proto::{frame::Frame, headers::Header},
-    qpack,
+    ext::{HeaderOrder, PseudoOrder},
+    proto::{
+        frame::{Frame, PushPromise},
+        headers::Header,
+    },
     quic::SendStream as _,
     stream::{self},
 };
@@ -99,10 +102,65 @@ where
         self.inner.poll_recv_trailers(cx)
     }
 
+    /// Poll for an optional set of trailers for the request, with their fields' names in
+    /// the order its trailer section carries them
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub fn poll_recv_trailers_with_order(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<(HeaderMap, HeaderOrder)>, StreamError>> {
+        self.inner.poll_recv_trailers_with_order(cx)
+    }
+
     /// Tell the peer to stop sending into the underlying QUIC stream
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn stop_sending(&mut self, error_code: Code) {
         self.inner.stream.stop_sending(error_code)
+    }
+
+    /// Tell the client to stop sending as [`Self::stop_sending`] does, then wait for how it ends
+    /// the request stream: `Some` with the code it reset the stream with, `None` if it sent all
+    /// of it (or all of it was read). A relay learns which code to end the stream it relays this
+    /// one to with.
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub async fn stop_and_await_end(
+        &mut self,
+        error_code: Code,
+    ) -> Result<Option<Code>, StreamError> {
+        future::poll_fn(|cx| self.poll_stop_and_await_end(cx, error_code)).await
+    }
+
+    /// Poll [`Self::stop_and_await_end`]: the first call stops the stream
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub fn poll_stop_and_await_end(
+        &mut self,
+        cx: &mut Context<'_>,
+        error_code: Code,
+    ) -> Poll<Result<Option<Code>, StreamError>> {
+        self.inner
+            .stream
+            .poll_stop_and_await_end(cx, error_code)
+            .map(|ended| {
+                ended
+                    .map(|code| code.map(Code::from))
+                    .map_err(|error| self.handle_quic_stream_error(error))
+            })
+    }
+
+    /// Poll for the client resetting the request stream (RESET_STREAM), reading none of it:
+    /// `Some` with its code, `None` once it can't be reset any more. A relay waiting to send
+    /// what it read learns of the reset it then passes on. A RESET_STREAM_AT's comes from
+    /// [`Self::poll_recv_data`] once its reliable part was read.
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub fn poll_received_reset(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Code>, StreamError>> {
+        self.inner.stream.poll_received_reset(cx).map(|reset| {
+            reset
+                .map(|code| code.map(Code::from))
+                .map_err(|error| self.handle_quic_stream_error(error))
+        })
     }
 
     /// Returns the underlying stream id
@@ -131,6 +189,13 @@ where
     {
         self.inner.stream.is_0rtt()
     }
+
+    /// How the client used its QPACK encoder stream so far (see
+    /// [`crate::server::Connection::peer_qpack_encoder`]): once this request's headers are
+    /// decoded, the inserts they referenced included.
+    pub fn peer_qpack_encoder(&self) -> Option<crate::ext::QpackEncoderUse> {
+        self.inner.conn_state.qpack().encoder_use()
+    }
 }
 
 impl<S, B> RequestStream<S, B>
@@ -141,23 +206,38 @@ where
     /// Send the HTTP/3 response
     ///
     /// This should be called before trying to send any data with
-    /// [`RequestStream::send_data`].
+    /// [`RequestStream::send_data`]. A response carrying a [`HeaderOrder`] is encoded in
+    /// its order.
     pub async fn send_response(&mut self, resp: Response<()>) -> Result<(), StreamError> {
         let (parts, _) = resp.into_parts();
         let response::Parts {
-            status, headers, ..
+            status,
+            headers,
+            mut extensions,
+            ..
         } = parts;
-        let headers = Header::response(status, headers);
+        let mut headers = Header::response(status, headers);
+        if let Some(order) = extensions.remove::<HeaderOrder>() {
+            headers.set_order(order);
+        }
 
         let mut block = BytesMut::new();
-        let mem_size = qpack::encode_stateless(&mut block, headers).map_err(|_e| {
-            self.handle_connection_error_on_stream(InternalConnectionError {
-                code: Code::H3_INTERNAL_ERROR,
-                message: "Failed to encode headers".to_string(),
-            })
-        })?;
-
         let max_mem_size = self.inner.settings().max_field_section_size;
+        let mem_size = self
+            .inner
+            .conn_state
+            .encode(
+                self.inner.stream.send_id().into_inner(),
+                headers,
+                &mut block,
+                max_mem_size,
+            )
+            .map_err(|_e| {
+                self.handle_connection_error_on_stream(InternalConnectionError {
+                    code: Code::H3_INTERNAL_ERROR,
+                    message: "Failed to encode headers".to_string(),
+                })
+            })?;
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
         //# An implementation that
@@ -175,10 +255,77 @@ where
             });
         }
 
+        // The grease frame goes ahead of the response, not last: a client (aioquic) that
+        // ignores an unknown frame type also misses the end of a stream it ends.
+        self.inner.send_grease().await?;
         stream::write(&mut self.inner.stream, Frame::Headers(block.freeze()))
             .await
             .map_err(|e| self.handle_quic_stream_error(e))?;
 
+        Ok(())
+    }
+
+    /// Promise the push `push_id` (see [`super::PushOpener::allocate_push_id`]) of
+    /// `request`'s response: a PUSH_PROMISE on this stream, the request's fields in the order
+    /// its [`HeaderOrder`] and [`PseudoOrder`] give. Its response goes on the push stream
+    /// [`super::PushOpener::open_push_stream`] opens.
+    pub async fn push_promise(
+        &mut self,
+        push_id: u64,
+        request: &http::Request<()>,
+    ) -> Result<(), StreamError> {
+        let mut headers = Header::request(
+            request.method().clone(),
+            request.uri().clone(),
+            request.headers().clone(),
+            request.extensions().clone(),
+        )
+        .map_err(|_e| {
+            self.handle_connection_error_on_stream(InternalConnectionError {
+                code: Code::H3_INTERNAL_ERROR,
+                message: "Failed to build the promised request's headers".to_string(),
+            })
+        })?;
+        if let Some(order) = request.extensions().get::<HeaderOrder>() {
+            headers.set_order(order.clone());
+        }
+        if let Some(order) = request.extensions().get::<PseudoOrder>() {
+            headers.set_pseudo_order(order.clone());
+        }
+
+        let mut block = BytesMut::new();
+        let max_mem_size = self.inner.settings().max_field_section_size;
+        let mem_size = self
+            .inner
+            .conn_state
+            .encode(
+                self.inner.stream.send_id().into_inner(),
+                headers,
+                &mut block,
+                max_mem_size,
+            )
+            .map_err(|_e| {
+                self.handle_connection_error_on_stream(InternalConnectionError {
+                    code: Code::H3_INTERNAL_ERROR,
+                    message: "Failed to encode the promised request".to_string(),
+                })
+            })?;
+        if mem_size > max_mem_size {
+            return Err(StreamError::HeaderTooBig {
+                actual_size: mem_size,
+                max_size: max_mem_size,
+            });
+        }
+
+        stream::write(
+            &mut self.inner.stream,
+            Frame::PushPromise(PushPromise {
+                id: push_id,
+                encoded: block.freeze(),
+            }),
+        )
+        .await
+        .map_err(|e| self.handle_quic_stream_error(e))?;
         Ok(())
     }
 
@@ -194,11 +341,28 @@ where
         self.inner.stop_stream(error_code);
     }
 
+    /// Stop a stream with an error code, the data sent so far still delivered: with
+    /// RESET_STREAM_AT, where the peer can receive it
+    pub fn stop_stream_at_sent(&mut self, error_code: Code) {
+        self.inner.stop_stream_at_sent(error_code);
+    }
+
     /// Send a set of trailers to end the response.
     ///
     /// [`RequestStream::finish`] must be called to finalize a request.
     pub async fn send_trailers(&mut self, trailers: HeaderMap) -> Result<(), StreamError> {
         self.inner.send_trailers(trailers).await
+    }
+
+    /// Send a set of trailers to end the response, their fields in `order`.
+    ///
+    /// [`RequestStream::finish`] must be called to finalize a request.
+    pub async fn send_trailers_with_order(
+        &mut self,
+        trailers: HeaderMap,
+        order: HeaderOrder,
+    ) -> Result<(), StreamError> {
+        self.inner.send_trailers_with_order(trailers, order).await
     }
 
     /// End the response without trailers.

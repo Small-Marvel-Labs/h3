@@ -114,7 +114,8 @@ impl Frame<PayloadLen> {
             .map_err(|_| FrameError::Incomplete(remaining + 1))?;
 
         // These local limits bound encoded payloads before allocation or QPACK decoding.
-        const MAX_ENCODED_FIELD_FRAME: u64 = 1024 * 1024;
+        // A field section is limited by `ext::MAX_FIELD_SECTION_SIZE` instead of 1 MiB.
+        const MAX_ENCODED_FIELD_FRAME: u64 = crate::ext::MAX_FIELD_SECTION_SIZE;
         const MAX_RECEIVED_SETTINGS: u64 = 64 * 1024;
         match ty {
             FrameType::DATA => return Ok(Frame::Data(PayloadLen(len))),
@@ -202,7 +203,7 @@ where
                 buf.write_var(f.len() as u64);
             }
             Frame::Settings(f) => f.encode(buf),
-            Frame::PushPromise(f) => f.encode(buf),
+            Frame::PushPromise(f) => f.encode_header(buf),
             Frame::CancelPush(id) => simple_frame_encode(FrameType::CANCEL_PUSH, (*id).into(), buf),
             Frame::Goaway(id) => simple_frame_encode(FrameType::GOAWAY, *id, buf),
             Frame::MaxPushId(id) => simple_frame_encode(FrameType::MAX_PUSH_ID, (*id).into(), buf),
@@ -257,6 +258,7 @@ where
                 }
             }
             Frame::Headers(b) => buf.put_slice(b),
+            Frame::PushPromise(b) => buf.put_slice(&b.encoded),
             _ => (),
         }
     }
@@ -369,6 +371,22 @@ impl FrameType {
         buf.write_var(self.0);
     }
 
+    pub(crate) fn value(self) -> u64 {
+        self.0
+    }
+
+    /// Whether frames of type `ty` go only on a control stream (RFC 9114 §7.2.3, §7.2.4,
+    /// §7.2.6, §7.2.7)
+    pub(crate) fn is_control(ty: u64) -> bool {
+        [
+            Self::CANCEL_PUSH,
+            Self::SETTINGS,
+            Self::GOAWAY,
+            Self::MAX_PUSH_ID,
+        ]
+        .contains(&FrameType(ty))
+    }
+
     #[cfg(test)]
     pub(crate) const RESERVED: FrameType = FrameType(0x1f * 1337 + 0x21);
 }
@@ -384,8 +402,8 @@ pub(crate) trait FrameHeader {
 
 #[derive(Debug, PartialEq)]
 pub struct PushPromise {
-    id: u64,
-    encoded: Bytes,
+    pub(crate) id: u64,
+    pub(crate) encoded: Bytes,
 }
 
 impl FrameHeader for PushPromise {
@@ -412,10 +430,6 @@ impl PushPromise {
             encoded: buf.copy_to_bytes(buf.remaining()),
         })
     }
-    fn encode<B: BufMut>(&self, buf: &mut B) {
-        self.encode_header(buf);
-        buf.put(self.encoded.clone());
-    }
 }
 
 fn simple_frame_encode<B: BufMut>(ty: FrameType, id: VarInt, buf: &mut B) {
@@ -428,8 +442,6 @@ fn simple_frame_encode<B: BufMut>(ty: FrameType, id: VarInt, buf: &mut B) {
 pub struct SettingId(pub u64);
 
 impl SettingId {
-    const NONE: SettingId = SettingId(0);
-
     /// returns a SettingId type with random number of the 0x1f * N + 0x21
     /// format within the range of the Varint implementation
     pub fn grease() -> Self {
@@ -496,64 +508,58 @@ setting_identifiers! {
     WEBTRANSPORT_MAX_SESSIONS = 0x2b603743,
 }
 
-const SETTINGS_LEN: usize = 8;
-
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Settings {
-    entries: [(SettingId, u64); SETTINGS_LEN],
-    len: usize,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            entries: [(SettingId::NONE, 0); SETTINGS_LEN],
-            len: 0,
-        }
-    }
+    entries: Vec<(SettingId, u64)>,
 }
 
 impl FrameHeader for Settings {
     const TYPE: FrameType = FrameType::SETTINGS;
     fn len(&self) -> usize {
-        self.entries[..self.len].iter().fold(0, |len, (id, val)| {
+        self.entries.iter().fold(0, |len, (id, val)| {
             len + VarInt::from_u64(id.0).unwrap().size() + VarInt::from_u64(*val).unwrap().size()
         })
     }
 }
 
-impl Settings {
-    pub const MAX_ENCODED_SIZE: usize = SETTINGS_LEN * 2 * VarInt::MAX_SIZE;
-
-    pub fn insert(&mut self, id: SettingId, value: u64) -> Result<(), SettingsError> {
-        if self.len >= self.entries.len() {
-            return Err(SettingsError::Exceeded);
+impl FromIterator<(u64, u64)> for Settings {
+    fn from_iter<I: IntoIterator<Item = (u64, u64)>>(entries: I) -> Self {
+        Self {
+            entries: entries
+                .into_iter()
+                .map(|(id, value)| (SettingId(id), value))
+                .collect(),
         }
+    }
+}
 
+impl Settings {
+    pub fn insert(&mut self, id: SettingId, value: u64) -> Result<(), SettingsError> {
         //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
         //# The same setting identifier MUST NOT occur more than once in the
         //# SETTINGS frame.
-        if self.entries[..self.len].iter().any(|(i, _)| *i == id) {
+        if self.get(id).is_some() {
             return Err(SettingsError::Repeated(id));
         }
 
-        self.entries[self.len] = (id, value);
-        self.len += 1;
+        self.entries.push((id, value));
         Ok(())
     }
 
     pub fn get(&self, id: SettingId) -> Option<u64> {
-        for (entry_id, value) in self.entries.iter() {
-            if id == *entry_id {
-                return Some(*value);
-            }
-        }
-        None
+        self.entries
+            .iter()
+            .find(|(entry_id, _)| *entry_id == id)
+            .map(|(_, value)| *value)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.entries.iter().map(|(id, value)| (id.0, *value))
     }
 
     pub(crate) fn encode<T: BufMut>(&self, buf: &mut T) {
         self.encode_header(buf);
-        for (id, val) in self.entries[..self.len].iter() {
+        for (id, val) in self.entries.iter() {
             id.encode(buf);
             buf.write_var(*val);
         }
@@ -594,6 +600,7 @@ impl Settings {
                 //# any meaning upon receipt.
                 #[cfg(feature = "tracing")]
                 tracing::debug!("Unsupported setting: {:#x?}", identifier);
+                settings.entries.push((identifier, value));
             }
         }
         Ok(settings)
@@ -602,7 +609,6 @@ impl Settings {
 
 #[derive(Debug, PartialEq)]
 pub enum SettingsError {
-    Exceeded,
     Malformed,
     Repeated(SettingId),
     InvalidSettingId(u64),
@@ -614,10 +620,6 @@ impl std::error::Error for SettingsError {}
 impl fmt::Display for SettingsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SettingsError::Exceeded => write!(
-                f,
-                "max settings number exceeded, check for duplicate entries"
-            ),
             SettingsError::Malformed => write!(f, "malformed settings frame"),
             SettingsError::Repeated(id) => write!(f, "got setting 0x{:x} twice", id.0),
             SettingsError::InvalidSettingId(id) => write!(f, "setting id 0x{:x} is invalid", id),
@@ -749,34 +751,24 @@ mod tests {
     fn settings_frame() {
         codec_frame_check(
             Frame::Settings(Settings {
-                entries: [
+                entries: vec![
                     (SettingId::MAX_HEADER_LIST_SIZE, 0xfad1),
                     (SettingId::QPACK_MAX_TABLE_CAPACITY, 0xfad2),
                     (SettingId::QPACK_MAX_BLOCKED_STREAMS, 0xfad3),
                     (SettingId(95), 0),
-                    (SettingId::NONE, 0),
-                    (SettingId::NONE, 0),
-                    (SettingId::NONE, 0),
-                    (SettingId::NONE, 0),
                 ],
-                len: 4,
             }),
             &[
                 4, 18, 6, 128, 0, 250, 209, 1, 128, 0, 250, 210, 7, 128, 0, 250, 211, 64, 95, 0,
             ],
             Frame::Settings(Settings {
-                entries: [
+                entries: vec![
                     (SettingId::MAX_HEADER_LIST_SIZE, 0xfad1),
                     (SettingId::QPACK_MAX_TABLE_CAPACITY, 0xfad2),
                     (SettingId::QPACK_MAX_BLOCKED_STREAMS, 0xfad3),
-                    // check without the Grease setting because this is ignored
-                    (SettingId(0), 0),
-                    (SettingId::NONE, 0),
-                    (SettingId::NONE, 0),
-                    (SettingId::NONE, 0),
-                    (SettingId::NONE, 0),
+                    // the unknown setting is kept, in wire order
+                    (SettingId(95), 0),
                 ],
-                len: 3,
             }),
         );
     }

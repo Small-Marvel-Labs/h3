@@ -109,6 +109,130 @@ impl Builder {
     /// and accommodate future changes without breaking existing implementations.
     pub fn send_grease(&mut self, enabled: bool) -> &mut Self {
         self.config.send_grease = enabled;
+        self.config.send_grease_frame = enabled;
+        self.config.send_grease_stream = enabled;
+        self
+    }
+
+    /// Send a reserved frame on the first request stream
+    pub fn send_grease_frame(&mut self, enabled: bool) -> &mut Self {
+        self.config.send_grease_frame = enabled;
+        self
+    }
+
+    /// Open a unidirectional stream of a reserved type carrying a reserved frame
+    pub fn send_grease_stream(&mut self, enabled: bool) -> &mut Self {
+        self.config.send_grease_stream = enabled;
+        self
+    }
+
+    /// Send a reserved frame on the control stream right after the SETTINGS frame, of a random
+    /// type with a 6-byte payload. [`Builder::control_frames`] sends one of a given type and
+    /// payload instead.
+    pub fn send_control_grease_frame(&mut self, enabled: bool) -> &mut Self {
+        self.config.send_control_grease_frame = enabled;
+        self
+    }
+
+    /// Send these frames on the control stream after SETTINGS (and the reserved frame of
+    /// [`Builder::send_control_grease_frame`]), in this order: a client's recorded frames, such
+    /// as a reserved (GREASE) [`ControlFrame::Other`] with its type and payload length, or
+    /// MAX_PUSH_ID. After a MAX_PUSH_ID the client tolerates the server's pushes, cancelling
+    /// them. A frame with a value that is not a valid variable-length integer fails
+    /// [`Builder::build`].
+    ///
+    /// [`ControlFrame::Other`]: crate::ext::ControlFrame::Other
+    pub fn control_frames(
+        &mut self,
+        frames: impl IntoIterator<Item = crate::ext::ControlFrame>,
+    ) -> &mut Self {
+        self.config.control_frames = frames.into_iter().collect();
+        self
+    }
+
+    /// Deliver the pushes the server makes after this client's MAX_PUSH_ID
+    /// ([`Builder::control_frames`]) through [`Connection::subscribe_pushes`], instead of
+    /// cancelling them: each PUSH_PROMISE as a [`PushedRequest`] with its [`PushedResponse`].
+    /// Without a MAX_PUSH_ID nothing is delivered.
+    ///
+    /// [`PushedRequest`]: super::PushedRequest
+    /// [`PushedResponse`]: super::PushedResponse
+    pub fn deliver_pushes(&mut self, enabled: bool) -> &mut Self {
+        self.config.deliver_pushes = enabled;
+        self
+    }
+
+    /// Send these (identifier, value) pairs, in this order, as the SETTINGS frame instead of
+    /// the generated ones.
+    ///
+    /// The client then enforces and reports the MAX_FIELD_SECTION_SIZE, extended CONNECT,
+    /// datagram and WebTransport values they carry, overriding the other builder settings.
+    /// QPACK settings are sent as given and honoured as by [`Builder::qpack_max_table_capacity`]
+    /// and [`Builder::qpack_blocked_streams`].
+    pub fn raw_settings(&mut self, settings: impl IntoIterator<Item = (u64, u64)>) -> &mut Self {
+        self.config.raw_settings = Some(settings.into_iter().collect());
+        self
+    }
+
+    /// Advertise SETTINGS_QPACK_MAX_TABLE_CAPACITY: above 0, field sections are decoded with a
+    /// QPACK dynamic table of up to this many bytes, built from the peer's encoder stream, and
+    /// acknowledged on the decoder stream. 0 (the default) decodes without one, as before.
+    ///
+    /// The connection must be driven (polled) for the encoder stream to be read.
+    pub fn qpack_max_table_capacity(&mut self, value: u64) -> &mut Self {
+        self.config.settings.qpack_max_table_capacity = value;
+        self
+    }
+
+    /// Advertise SETTINGS_QPACK_BLOCKED_STREAMS: how many streams may wait for the QPACK encoder
+    /// instructions their field sections depend on. More is a QPACK_DECOMPRESSION_FAILED
+    /// connection error.
+    pub fn qpack_blocked_streams(&mut self, value: u64) -> &mut Self {
+        self.config.settings.qpack_blocked_streams = value;
+        self
+    }
+
+    /// Encode field sections with the peer's QPACK dynamic table: once its SETTINGS allow a
+    /// capacity above 0, send Set Dynamic Table Capacity with the smaller of that and
+    /// `capacity`, then insert fields on the encoder stream and reference them, within the
+    /// peer's blocked-streams limit, and read its decoder stream. 0 (the default) encodes
+    /// without a dynamic table, as before.
+    ///
+    /// A field without an exact static-table match is referenced if an identical entry exists,
+    /// else inserted (unless it takes more than half the capacity, or is `:path`,
+    /// `content-length`, `date`, `etag`, `last-modified`, `if-modified-since`, `if-none-match`,
+    /// `authorization` or `proxy-authorization`) and referenced, else sent as a literal with a
+    /// static or dynamic name reference when one exists. Strings are Huffman-encoded. Entries
+    /// are evicted oldest first, only once acknowledged and unreferenced.
+    ///
+    /// The connection must be driven (polled) for the encoder stream to be written.
+    pub fn qpack_encoder_capacity(&mut self, capacity: u64) -> &mut Self {
+        self.config.qpack_encoder_capacity = capacity;
+        self
+    }
+
+    /// Open the QPACK decoder stream before the encoder stream, as Chrome does, so it takes
+    /// the lower stream ID. By default the encoder stream is opened first.
+    pub fn qpack_decoder_stream_first(&mut self, enabled: bool) -> &mut Self {
+        self.config.qpack_decoder_stream_first = enabled;
+        self
+    }
+
+    /// Write each QPACK stream's type only with its first instruction, as Chrome does, so a
+    /// stream that never carries one is never seen by the peer. By default both stream types
+    /// are written right after SETTINGS.
+    pub fn qpack_lazy_stream_types(&mut self, enabled: bool) -> &mut Self {
+        self.config.qpack_lazy_stream_types = enabled;
+        self
+    }
+
+    /// Hold back the control stream's SETTINGS and frames, the QPACK streams' types and the
+    /// reserved stream until [`Connection::start`], as from a client whose SETTINGS arrive
+    /// after its first request: requests can be sent at once, their field sections encoded
+    /// without the QPACK dynamic table, and responses are decoded without one until then. The
+    /// streams are opened (taking their IDs) at once.
+    pub fn defer_settings(&mut self, enabled: bool) -> &mut Self {
+        self.config.defer_settings = enabled;
         self
     }
 
@@ -126,6 +250,16 @@ impl Builder {
         self
     }
 
+    /// The configuration, its settings taken from the raw SETTINGS when given
+    pub(super) fn config(&self) -> Config {
+        let mut config = self.config.clone();
+        if let Some(raw) = &config.raw_settings {
+            config.settings = raw.into();
+        }
+        config.settings.bound_field_section();
+        config
+    }
+
     /// Create a new HTTP/3 client from a `quic` connection
     pub async fn build<C, O, B>(
         &mut self,
@@ -141,13 +275,14 @@ impl Builder {
 
         let conn_state = Arc::new(shared);
 
-        let inner = ConnectionInner::new(quic, conn_state.clone(), self.config).await?;
+        let inner = ConnectionInner::new(quic, conn_state.clone(), self.config()).await?;
         let send_request = SendRequest {
             open,
             conn_state,
-            max_field_section_size: self.config.settings.max_field_section_size,
+            max_field_section_size: inner.config.settings.max_field_section_size,
             sender_count: Arc::new(AtomicUsize::new(1)),
-            send_grease_frame: self.config.send_grease,
+            send_grease_frame: inner.config.send_grease_frame,
+            after_goaway: false,
             _buf: PhantomData,
         };
 

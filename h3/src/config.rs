@@ -3,7 +3,7 @@ use std::convert::TryFrom;
 use crate::proto::{frame, varint::VarInt};
 
 /// Configures the HTTP/3 connection
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Config {
     /// Just like in HTTP/2, HTTP/3 also uses the concept of "grease"
@@ -11,6 +11,26 @@ pub struct Config {
     /// In HTTP/3, the concept of grease is used to ensure that the protocol can evolve
     /// and accommodate future changes without breaking existing implementations.
     pub(crate) send_grease: bool,
+    pub(crate) send_grease_frame: bool,
+    pub(crate) send_grease_stream: bool,
+    pub(crate) send_control_grease_frame: bool,
+    /// SETTINGS sent verbatim instead of the ones generated from `settings`
+    pub(crate) raw_settings: Option<frame::Settings>,
+    /// The largest QPACK dynamic table capacity the encoder sets; 0 encodes statelessly
+    pub(crate) qpack_encoder_capacity: u64,
+    /// Open the QPACK decoder stream before the encoder stream
+    pub(crate) qpack_decoder_stream_first: bool,
+    /// Write each QPACK stream's type only with its first instruction
+    pub(crate) qpack_lazy_stream_types: bool,
+    /// Frames sent on the control stream after SETTINGS
+    pub(crate) control_frames: Vec<crate::ext::ControlFrame>,
+    /// Deliver the pushes a client that sent MAX_PUSH_ID gets, rather than cancel them
+    pub(crate) deliver_pushes: bool,
+    /// Hold back SETTINGS and the rest written on the unidirectional streams until started
+    pub(crate) defer_settings: bool,
+    /// A server's accept ends once a GOAWAY was received, or one sent rejected a request, and
+    /// the requests in flight completed
+    pub(crate) end_after_goaway: bool,
 
     #[cfg(test)]
     pub(crate) send_settings: bool,
@@ -44,6 +64,10 @@ pub struct Settings {
     pub(crate) enable_datagram: bool,
     /// The maximum number of concurrent streams that can be opened by the peer.
     pub(crate) max_webtransport_sessions: u64,
+    /// SETTINGS_QPACK_MAX_TABLE_CAPACITY: the QPACK dynamic table capacity the endpoint decodes with
+    pub(crate) qpack_max_table_capacity: u64,
+    /// SETTINGS_QPACK_BLOCKED_STREAMS: how many streams may wait for QPACK encoder instructions
+    pub(crate) qpack_blocked_streams: u64,
 }
 
 impl From<&frame::Settings> for Settings {
@@ -68,6 +92,12 @@ impl From<&frame::Settings> for Settings {
                 .get(frame::SettingId::ENABLE_CONNECT_PROTOCOL)
                 .map(|value| value != 0)
                 .unwrap_or(defaults.enable_extended_connect),
+            qpack_max_table_capacity: settings
+                .get(frame::SettingId::QPACK_MAX_TABLE_CAPACITY)
+                .unwrap_or(defaults.qpack_max_table_capacity),
+            qpack_blocked_streams: settings
+                .get(frame::SettingId::QPACK_MAX_BLOCKED_STREAMS)
+                .unwrap_or(defaults.qpack_blocked_streams),
         }
     }
 }
@@ -80,6 +110,17 @@ impl TryFrom<Config> for frame::Settings {
         let Config {
             send_grease,
             max_buffered_extension_streams: _,
+            send_grease_frame: _,
+            send_grease_stream: _,
+            deliver_pushes: _,
+            send_control_grease_frame: _,
+            raw_settings,
+            qpack_encoder_capacity: _,
+            qpack_decoder_stream_first: _,
+            qpack_lazy_stream_types: _,
+            control_frames: _,
+            defer_settings: _,
+            end_after_goaway: _,
             #[cfg(test)]
                 send_settings: _,
             settings:
@@ -89,8 +130,23 @@ impl TryFrom<Config> for frame::Settings {
                     enable_extended_connect,
                     enable_datagram,
                     max_webtransport_sessions,
+                    qpack_max_table_capacity,
+                    qpack_blocked_streams,
                 },
         } = value;
+
+        if let Some(raw) = raw_settings {
+            if let Some((id, value)) = raw
+                .iter()
+                .find(|&(id, value)| VarInt::from_u64(id).and(VarInt::from_u64(value)).is_err())
+            {
+                return Err(frame::SettingsError::InvalidSettingValue(
+                    frame::SettingId(id),
+                    value,
+                ));
+            }
+            return Ok(raw);
+        }
 
         if send_grease {
             //  Grease Settings (https://www.rfc-editor.org/rfc/rfc9114.html#name-defined-settings-parameters)
@@ -116,6 +172,18 @@ impl TryFrom<Config> for frame::Settings {
             }
         }
 
+        if qpack_max_table_capacity > 0 {
+            settings.insert(
+                frame::SettingId::QPACK_MAX_TABLE_CAPACITY,
+                qpack_max_table_capacity,
+            )?;
+        }
+        if qpack_blocked_streams > 0 {
+            settings.insert(
+                frame::SettingId::QPACK_MAX_BLOCKED_STREAMS,
+                qpack_blocked_streams,
+            )?;
+        }
         settings.insert(
             frame::SettingId::MAX_HEADER_LIST_SIZE,
             max_field_section_size,
@@ -146,11 +214,21 @@ impl Default for Settings {
             enable_extended_connect: false,
             enable_datagram: false,
             max_webtransport_sessions: 0,
+            qpack_max_table_capacity: 0,
+            qpack_blocked_streams: 0,
         }
     }
 }
 
 impl Settings {
+    /// Accepts no field section past [`crate::ext::MAX_FIELD_SECTION_SIZE`]: the bound is
+    /// sent unless the SETTINGS are raw, which send what they say.
+    pub(crate) fn bound_field_section(&mut self) {
+        self.max_field_section_size = self
+            .max_field_section_size
+            .min(crate::ext::MAX_FIELD_SECTION_SIZE);
+    }
+
     /// https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3/#section-3.1
     /// Sets `SETTINGS_ENABLE_WEBTRANSPORT` if enabled
     pub fn enable_webtransport(&self) -> bool {
@@ -176,6 +254,17 @@ impl Default for Config {
         Self {
             send_grease: true,
             max_buffered_extension_streams: usize::MAX,
+            send_grease_frame: true,
+            send_grease_stream: true,
+            send_control_grease_frame: false,
+            raw_settings: None,
+            qpack_encoder_capacity: 0,
+            qpack_decoder_stream_first: false,
+            qpack_lazy_stream_types: false,
+            control_frames: Vec::new(),
+            deliver_pushes: false,
+            defer_settings: false,
+            end_after_goaway: true,
             #[cfg(test)]
             send_settings: true,
             settings: Default::default(),

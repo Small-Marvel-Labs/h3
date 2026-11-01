@@ -4,7 +4,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::{future, ready};
 use pin_project_lite::pin_project;
 use tokio::io::ReadBuf;
@@ -17,7 +17,7 @@ use crate::{
         coding::Encode,
         frame::{Frame, Settings},
         stream::StreamType,
-        varint::VarInt,
+        varint::{BufMutExt, VarInt},
     },
     quic::{
         self, BidiStream, ConnectionErrorIncoming, RecvStream, SendStream, SendStreamUnframed,
@@ -46,6 +46,59 @@ where
     Ok(())
 }
 
+/// Transmits data already in wire format, in pieces that fit a [`WriteBuf`].
+pub(crate) async fn write_encoded<S, B>(
+    stream: &mut S,
+    data: &[u8],
+) -> Result<(), StreamErrorIncoming>
+where
+    S: SendStream<B>,
+    B: Buf,
+{
+    for chunk in data.chunks(WRITE_BUF_ENCODE_SIZE) {
+        write(stream, WriteBuf::encoded(chunk)).await?;
+    }
+
+    Ok(())
+}
+
+/// Bytes already in wire format queued for a unidirectional stream, written as the stream
+/// accepts them
+#[derive(Default)]
+pub(crate) struct Queued {
+    pub(crate) data: BytesMut,
+    /// A piece was handed to the stream and not yet accepted
+    in_flight: bool,
+}
+
+impl Queued {
+    /// Writes the queued bytes, a [`WriteBuf`] at a time.
+    pub(crate) fn poll_write<S, B>(
+        &mut self,
+        stream: &mut S,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), StreamErrorIncoming>>
+    where
+        S: SendStream<B>,
+        B: Buf,
+    {
+        loop {
+            if self.in_flight {
+                ready!(stream.poll_ready(cx))?;
+                self.in_flight = false;
+            }
+            if self.data.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            let chunk = self
+                .data
+                .split_to(self.data.len().min(WRITE_BUF_ENCODE_SIZE));
+            stream.send_data(WriteBuf::encoded(&chunk))?;
+            self.in_flight = true;
+        }
+    }
+}
+
 const WRITE_BUF_ENCODE_SIZE: usize = StreamType::MAX_ENCODED_SIZE + Frame::MAX_ENCODED_SIZE;
 
 /// Wrap frames to encode their header on the stack before sending them on the wire
@@ -69,6 +122,18 @@ impl<B> WriteBuf<B>
 where
     B: Buf,
 {
+    /// Wraps up to `WRITE_BUF_ENCODE_SIZE` bytes already in wire format
+    fn encoded(data: &[u8]) -> Self {
+        let mut buf = Self {
+            buf: [0; WRITE_BUF_ENCODE_SIZE],
+            len: data.len(),
+            pos: 0,
+            frame: None,
+        };
+        buf.buf[..data.len()].copy_from_slice(data);
+        buf
+    }
+
     fn encode_stream_type(&mut self, ty: StreamType) {
         let mut buf_mut = &mut self.buf[self.len..];
 
@@ -126,6 +191,8 @@ where
 
 pub enum UniStreamHeader {
     Control(Settings),
+    /// A push stream, with its push ID
+    Push(u64),
     WebTransportUni(SessionId),
     Encoder,
     Decoder,
@@ -137,6 +204,10 @@ impl Encode for UniStreamHeader {
             Self::Control(settings) => {
                 StreamType::CONTROL.encode(buf);
                 settings.encode(buf);
+            }
+            Self::Push(push_id) => {
+                StreamType::PUSH.encode(buf);
+                buf.write_var(*push_id);
             }
             Self::WebTransportUni(session_id) => {
                 StreamType::WEBTRANSPORT_UNI.encode(buf);
@@ -261,7 +332,7 @@ where
     B: Buf,
 {
     Control(FrameStream<S, B>),
-    Push(FrameStream<S, B>),
+    Push(u64, FrameStream<S, B>),
     Encoder(BufRecvStream<S, B>),
     Decoder(BufRecvStream<S, B>),
     WebTransportUni(SessionId, BufRecvStream<S, B>),
@@ -291,10 +362,18 @@ where
         }
     }
 
+    pub fn id_and_type(&self) -> (quic::StreamId, u64) {
+        let ty = self.ty.as_ref().expect("Stream type not resolved yet");
+        (self.stream.recv_id(), ty.value())
+    }
+
     pub fn into_stream(self) -> AcceptedRecvStream<S, B> {
         match self.ty.expect("Stream type not resolved yet") {
             StreamType::CONTROL => AcceptedRecvStream::Control(FrameStream::new(self.stream)),
-            StreamType::PUSH => AcceptedRecvStream::Push(FrameStream::new(self.stream)),
+            StreamType::PUSH => AcceptedRecvStream::Push(
+                self.id.expect("Push ID not resolved yet").into_inner(),
+                FrameStream::new(self.stream),
+            ),
             StreamType::ENCODER => AcceptedRecvStream::Encoder(self.stream),
             StreamType::DECODER => AcceptedRecvStream::Decoder(self.stream),
             StreamType::WEBTRANSPORT_UNI => AcceptedRecvStream::WebTransportUni(
@@ -314,6 +393,27 @@ where
         let mut stream_stopped = None;
 
         loop {
+            // A varint buffered whole (a push stream's push ID, read with its type) is taken
+            // without waiting for more of the stream.
+            let mut buf = self.stream.buf_mut();
+            if self.expected.is_none() && buf.remaining() >= 1 {
+                self.expected = Some(VarInt::encoded_size(buf.chunk()[0]));
+            }
+
+            if let Some(expected) = self.expected {
+                if buf.remaining() >= expected {
+                    self.expected = None;
+                    let reult = VarInt::decode(&mut buf).map_err(|_| {
+                        PollTypeError::InternalError(InternalConnectionError::new(
+                            Code::H3_INTERNAL_ERROR,
+                            "Unexpected end parsing varint".to_string(),
+                        ))
+                    })?;
+
+                    return Poll::Ready(Ok((reult, stream_stopped)));
+                }
+            }
+
             if stream_stopped.is_some() {
                 return Poll::Ready(Err(PollTypeError::EndOfStream));
             }
@@ -327,7 +427,7 @@ where
                 Err(StreamErrorIncoming::ConnectionErrorIncoming { connection_error }) => {
                     return Poll::Ready(Err(PollTypeError::IncomingError(connection_error)));
                 }
-                Err(StreamErrorIncoming::StreamTerminated { error_code }) => {
+                Err(StreamErrorIncoming::StreamTerminated { error_code, .. }) => {
                     Some(StreamEnd::Reset(error_code))
                 }
                 Err(StreamErrorIncoming::Unknown(_err)) => {
@@ -337,28 +437,6 @@ where
                     Some(StreamEnd::Other)
                 }
             };
-
-            let mut buf = self.stream.buf_mut();
-            if self.expected.is_none() && buf.remaining() >= 1 {
-                self.expected = Some(VarInt::encoded_size(buf.chunk()[0]));
-            }
-
-            if let Some(expected) = self.expected {
-                if buf.remaining() < expected {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-
-            let reult = VarInt::decode(&mut buf).map_err(|_| {
-                PollTypeError::InternalError(InternalConnectionError::new(
-                    Code::H3_INTERNAL_ERROR,
-                    "Unexpected end parsing varint".to_string(),
-                ))
-            })?;
-
-            return Poll::Ready(Ok((reult, stream_stopped)));
         }
     }
 
@@ -497,6 +575,12 @@ impl<B, S: RecvStream> BufRecvStream<S, B> {
     pub fn is_eos(&self) -> bool {
         self.eos
     }
+
+    /// The bytes buffered, whether the stream had ended, and the stream
+    pub(crate) fn into_parts(mut self) -> (Bytes, bool, S) {
+        let read = self.buf.copy_to_bytes(self.buf.remaining());
+        (read, self.eos, self.stream)
+    }
 }
 
 impl<S: RecvStream, B> RecvStream for BufRecvStream<S, B> {
@@ -523,6 +607,21 @@ impl<S: RecvStream, B> RecvStream for BufRecvStream<S, B> {
         self.stream.stop_sending(error_code)
     }
 
+    fn poll_stop_and_await_end(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        error_code: u64,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        self.stream.poll_stop_and_await_end(cx, error_code)
+    }
+
+    fn poll_received_reset(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        self.stream.poll_received_reset(cx)
+    }
+
     fn recv_id(&self) -> quic::StreamId {
         self.stream.recv_id()
     }
@@ -542,6 +641,10 @@ where
 
     fn reset(&mut self, reset_code: u64) {
         self.stream.reset(reset_code)
+    }
+
+    fn reset_at_sent(&mut self, reset_code: u64) {
+        self.stream.reset_at_sent(reset_code)
     }
 
     fn send_id(&self) -> quic::StreamId {

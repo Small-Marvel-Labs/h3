@@ -635,7 +635,7 @@ async fn header_too_big_discard_from_client() {
         assert_matches!(
             err.as_ref().unwrap(),
             StreamError::RemoteTerminate {
-                code: Code::H3_REQUEST_CANCELLED,
+                code: Code::H3_EXCESSIVE_LOAD,
                 ..
             }
         );
@@ -1361,7 +1361,8 @@ async fn request_invalid_trailing_byte() {
 
 #[tokio::test]
 async fn request_invalid_data_frame_length_too_large() {
-    request_sequence_frame_error(|mut buf| {
+    // The DATA frame takes the trailers' type: their length, 0xd, reads as a MAX_PUSH_ID frame's.
+    request_sequence_unexpected(|mut buf| {
         request_encode(
             &mut buf,
             Request::post("http://localhost/salut").body(()).unwrap(),

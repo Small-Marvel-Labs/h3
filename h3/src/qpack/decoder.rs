@@ -1,12 +1,14 @@
-use bytes::{Buf, BufMut};
+use bytes::{Buf, BufMut, BytesMut};
 use std::{convert::TryInto, fmt, io::Cursor, num::TryFromIntError};
 
 #[cfg(feature = "tracing")]
 use tracing::trace;
 
+use crate::ext::QpackEncoderUse;
+
 use super::{
     dynamic::{DynamicTable, DynamicTableDecoder, Error as DynamicTableError},
-    field::HeaderField,
+    field::{HeaderField, ESTIMATED_OVERHEAD_BYTES},
     static_::{Error as StaticError, StaticTable},
     vas,
 };
@@ -38,6 +40,43 @@ pub enum DecoderError {
     UnexpectedEnd,
     HeaderTooLong(u64),
     BufSize(TryFromIntError),
+    InvalidInsertCount(usize),
+    ReferenceBeyondRequired(usize),
+    CapacityTooLarge(usize),
+}
+
+/// The least size the entry of an insert instruction (its first byte `first`) cut short in
+/// `read` can have: its strings' lengths come before them, and a Huffman-coded string decodes
+/// to at least a byte per 30 bits, the longest code. Another instruction, or an insert whose
+/// name index is cut short, gives 0: it waits for the rest.
+fn least_entry_size(first: u8, read: &[u8]) -> u64 {
+    // A string's least decoded length and its length, once its prefix is read
+    fn string(size: u8, buf: &mut Cursor<&[u8]>) -> Option<(u64, u64)> {
+        let (flags, len) = prefix_int::decode(size - 1, buf).ok()?;
+        let least = match flags & 1 {
+            1 => len.saturating_mul(8) / 30,
+            _ => len,
+        };
+        Some((least, len))
+    }
+    let mut buf = Cursor::new(read);
+    let mut least = ESTIMATED_OVERHEAD_BYTES as u64;
+    match EncoderInstruction::decode(first) {
+        EncoderInstruction::InsertWithoutNameRef => {
+            if let Some((name, len)) = string(6, &mut buf) {
+                least += name;
+                if buf.remaining() as u64 >= len {
+                    buf.advance(len as usize);
+                    least += string(8, &mut buf).map_or(0, |(value, _)| value);
+                }
+            }
+        }
+        EncoderInstruction::InsertWithNameRef if prefix_int::decode(6, &mut buf).is_ok() => {
+            least += string(8, &mut buf).map_or(0, |(value, _)| value);
+        }
+        _ => return 0,
+    }
+    least
 }
 
 impl std::error::Error for DecoderError {}
@@ -56,6 +95,23 @@ impl std::fmt::Display for DecoderError {
             DecoderError::UnexpectedEnd => write!(f, "unexpected end"),
             DecoderError::HeaderTooLong(_) => write!(f, "header too long"),
             DecoderError::BufSize(_) => write!(f, "number in buffer wrong size"),
+            DecoderError::InvalidInsertCount(n) => {
+                write!(f, "invalid encoded required insert count: {}", n)
+            }
+            DecoderError::ReferenceBeyondRequired(i) => {
+                write!(
+                    f,
+                    "reference to entry {} beyond the required insert count",
+                    i
+                )
+            }
+            DecoderError::CapacityTooLarge(n) => {
+                write!(
+                    f,
+                    "dynamic table capacity {} above the advertised maximum",
+                    n
+                )
+            }
         }
     }
 }
@@ -74,20 +130,40 @@ pub struct Decoded {
     pub fields: Vec<HeaderField>,
     /// Whether one or more encoded fields were referencing the dynamic table
     pub dyn_ref: bool,
+    /// The field section's Required Insert Count
+    pub required_insert_count: usize,
     /// Decoded size, calculated as stated in "4.1.1.3. Header Size Constraints"
     pub mem_size: u64,
 }
 
 pub struct Decoder {
     table: DynamicTable,
+    /// The SETTINGS_QPACK_MAX_TABLE_CAPACITY this decoder advertised
+    max_capacity: usize,
 }
 
 impl Decoder {
-    // Decode field lines received on Request of Push stream.
+    pub fn new(max_capacity: usize) -> Self {
+        Self {
+            table: DynamicTable::new(),
+            max_capacity,
+        }
+    }
+
+    pub fn total_inserted(&self) -> usize {
+        self.table.total_inserted()
+    }
+
+    // Decode field lines received on Request of Push stream, stopping once they exceed
+    // `max_size`: the section is refused, though acknowledged as a whole one is.
     // https://www.rfc-editor.org/rfc/rfc9204.html#name-field-line-representations
-    pub fn decode_header<T: Buf>(&self, buf: &mut T) -> Result<Decoded, DecoderError> {
-        let (required_ref, base) = HeaderPrefix::decode(buf)?
-            .get(self.table.total_inserted(), self.table.max_mem_size())?;
+    pub fn decode_header<T: Buf>(
+        &self,
+        buf: &mut T,
+        max_size: u64,
+    ) -> Result<Decoded, DecoderError> {
+        let (required_ref, base) =
+            HeaderPrefix::decode(buf)?.get(self.table.total_inserted(), self.max_capacity)?;
 
         if required_ref > self.table.total_inserted() {
             return Err(DecoderError::MissingRefs(required_ref));
@@ -98,8 +174,11 @@ impl Decoder {
         let mut mem_size = 0;
         let mut fields = Vec::new();
         while buf.has_remaining() {
-            let field = Self::parse_header_field(&decoder_table, buf)?;
+            let field = Self::parse_header_field(&decoder_table, base, required_ref, buf)?;
             mem_size += field.mem_size() as u64;
+            if mem_size > max_size {
+                break;
+            }
             fields.push(field);
         }
 
@@ -107,6 +186,7 @@ impl Decoder {
             fields,
             mem_size,
             dyn_ref: required_ref > 0,
+            required_insert_count: required_ref,
         })
     }
 
@@ -136,6 +216,61 @@ impl Decoder {
         }
 
         Ok(self.table.total_inserted())
+    }
+
+    /// Applies the peer's encoder-stream instructions buffered in `read`, leaving an incomplete
+    /// last instruction there, and records how the peer uses the stream.
+    // https://www.rfc-editor.org/rfc/rfc9204.html#name-encoder-instructions
+    pub fn on_encoder_stream(
+        &mut self,
+        read: &mut BytesMut,
+        usage: &mut QpackEncoderUse,
+    ) -> Result<(), DecoderError> {
+        while let Some(&first) = read.first() {
+            let Some(instruction) = self.parse_instruction(read)? else {
+                break;
+            };
+
+            #[cfg(feature = "tracing")]
+            trace!("instruction {:?}", instruction);
+
+            match instruction {
+                Instruction::TableSizeUpdate(size) => {
+                    //= https://www.rfc-editor.org/rfc/rfc9204#section-4.3.1
+                    //# The decoder MUST treat a new dynamic table capacity
+                    //# value that exceeds this limit as a connection error of type
+                    //# QPACK_ENCODER_STREAM_ERROR.
+                    if size > self.max_capacity {
+                        return Err(DecoderError::CapacityTooLarge(size));
+                    }
+                    self.table.set_max_size(size)?;
+                    if usage.capacities.len() < 16 {
+                        usage.capacities.push(size as u64);
+                    }
+                }
+                Instruction::Insert(field) => {
+                    //= https://www.rfc-editor.org/rfc/rfc9204#section-3.2.2
+                    //# It is an error if the encoder attempts to add an entry that is larger than
+                    //# the dynamic table capacity; the decoder MUST treat this as a connection error
+                    //# of type QPACK_ENCODER_STREAM_ERROR.
+                    if field.mem_size() > self.table.max_mem_size() {
+                        return Err(DecoderError::DynamicTable(
+                            DynamicTableError::MaxTableSizeReached,
+                        ));
+                    }
+                    self.table.put(field)?;
+                    match EncoderInstruction::decode(first) {
+                        EncoderInstruction::InsertWithNameRef if first & 0b0100_0000 != 0 => {
+                            usage.inserts_static_name += 1
+                        }
+                        EncoderInstruction::InsertWithNameRef => usage.inserts_dynamic_name += 1,
+                        EncoderInstruction::InsertWithoutNameRef => usage.inserts_literal_name += 1,
+                        _ => usage.duplicates += 1,
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn parse_instruction<R: Buf>(&self, read: &mut R) -> Result<Option<Instruction>, DecoderError> {
@@ -169,6 +304,16 @@ impl Decoder {
             },
         };
 
+        // An insert cut short whose announced lengths already make its entry larger than the
+        // table is refused before the rest arrives, not buffered whole to be refused then.
+        if instruction.is_none()
+            && least_entry_size(first, read.chunk()) > self.table.max_mem_size() as u64
+        {
+            return Err(DecoderError::DynamicTable(
+                DynamicTableError::MaxTableSizeReached,
+            ));
+        }
+
         if instruction.is_some() {
             let pos = buf.position();
             read.advance(pos as usize);
@@ -179,29 +324,45 @@ impl Decoder {
 
     fn parse_header_field<R: Buf>(
         table: &DynamicTableDecoder,
+        base: usize,
+        required: usize,
         buf: &mut R,
     ) -> Result<HeaderField, DecoderError> {
+        //= https://www.rfc-editor.org/rfc/rfc9204#section-2.2.3
+        //# If the decoder encounters a reference in a field line representation
+        //# to a dynamic table entry that has already been evicted or that has an
+        //# absolute index greater than or equal to the declared Required Insert
+        //# Count (Section 4.5.1), it MUST treat this as a connection error of
+        //# type QPACK_DECOMPRESSION_FAILED.
+        let relative = |index: usize| match base.checked_sub(index + 1) {
+            Some(absolute) if absolute < required => table.get_relative(index),
+            _ => Err(DynamicTableError::BadRelativeIndex(index)),
+        };
+        let postbase = |index: usize| {
+            if base + index >= required {
+                return Err(DecoderError::ReferenceBeyondRequired(base + index));
+            }
+            Ok(table.get_postbase(index)?)
+        };
         let first = buf.chunk()[0];
         let field = match HeaderBlockField::decode(first) {
             HeaderBlockField::Indexed => match Indexed::decode(buf)? {
                 Indexed::Static(index) => StaticTable::get(index)?.clone(),
-                Indexed::Dynamic(index) => table.get_relative(index)?.clone(),
+                Indexed::Dynamic(index) => relative(index)?.clone(),
             },
             HeaderBlockField::IndexedWithPostBase => {
                 let index = IndexedWithPostBase::decode(buf)?.0;
-                table.get_postbase(index)?.clone()
+                postbase(index)?.clone()
             }
             HeaderBlockField::LiteralWithNameRef => match LiteralWithNameRef::decode(buf)? {
                 LiteralWithNameRef::Static { index, value } => {
                     StaticTable::get(index)?.with_value(value)
                 }
-                LiteralWithNameRef::Dynamic { index, value } => {
-                    table.get_relative(index)?.with_value(value)
-                }
+                LiteralWithNameRef::Dynamic { index, value } => relative(index)?.with_value(value),
             },
             HeaderBlockField::LiteralWithPostBaseNameRef => {
                 let literal = LiteralWithPostBaseNameRef::decode(buf)?;
-                table.get_postbase(literal.index)?.with_value(literal.value)
+                postbase(literal.index)?.with_value(literal.value)
             }
             HeaderBlockField::Literal => {
                 let literal = Literal::decode(buf)?;
@@ -258,13 +419,17 @@ pub fn decode_stateless<T: Buf>(buf: &mut T, max_size: u64) -> Result<Decoded, D
         fields,
         mem_size,
         dyn_ref: false,
+        required_insert_count: 0,
     })
 }
 
 #[cfg(test)]
 impl From<DynamicTable> for Decoder {
     fn from(table: DynamicTable) -> Self {
-        Self { table }
+        Self {
+            max_capacity: table.max_mem_size(),
+            table,
+        }
     }
 }
 
@@ -330,6 +495,7 @@ impl From<ParseError> for DecoderError {
             ParseError::String(x) => DecoderError::InvalidString(x),
             ParseError::InvalidPrefix(p) => DecoderError::UnknownPrefix(p),
             ParseError::InvalidBase(b) => DecoderError::BadBaseIndex(b),
+            ParseError::InvalidInsertCount(n) => DecoderError::InvalidInsertCount(n),
         }
     }
 }
@@ -568,7 +734,7 @@ mod tests {
 
         let mut read = Cursor::new(&buf);
         assert_eq!(
-            decoder.decode_header(&mut read),
+            decoder.decode_header(&mut read, u64::MAX),
             Err(DecoderError::MissingRefs(8))
         );
     }
@@ -599,7 +765,7 @@ mod tests {
         let decoder = Decoder::from(build_table_with_size(2));
         let Decoded {
             fields, dyn_ref, ..
-        } = decoder.decode_header(&mut read).unwrap();
+        } = decoder.decode_header(&mut read, u64::MAX).unwrap();
         assert!(dyn_ref);
         assert_eq!(
             fields,
@@ -631,7 +797,7 @@ mod tests {
         let decoder = Decoder::from(build_table_with_size(4));
         let Decoded {
             fields, dyn_ref, ..
-        } = decoder.decode_header(&mut read).unwrap();
+        } = decoder.decode_header(&mut read, u64::MAX).unwrap();
         assert!(dyn_ref);
         assert_eq!(fields, &[field(2), field(3), field(4)])
     }
@@ -651,7 +817,7 @@ mod tests {
         let decoder = Decoder::from(build_table_with_size(4));
         let Decoded {
             fields, dyn_ref, ..
-        } = decoder.decode_header(&mut read).unwrap();
+        } = decoder.decode_header(&mut read, u64::MAX).unwrap();
         assert!(dyn_ref);
         assert_eq!(
             fields,
@@ -665,14 +831,14 @@ mod tests {
     #[test]
     fn decode_post_base_name_ref_header_field() {
         let mut buf = vec![];
-        HeaderPrefix::new(2, 2, 4, TABLE_SIZE).encode(&mut buf);
+        HeaderPrefix::new(3, 2, 4, TABLE_SIZE).encode(&mut buf);
         LiteralWithPostBaseNameRef::new(0, "new bar3")
             .encode(&mut buf)
             .unwrap();
 
         let mut read = Cursor::new(&buf);
         let decoder = Decoder::from(build_table_with_size(4));
-        let Decoded { fields, .. } = decoder.decode_header(&mut read).unwrap();
+        let Decoded { fields, .. } = decoder.decode_header(&mut read, u64::MAX).unwrap();
         assert_eq!(fields, &[field(3).with_value("new bar3")]);
     }
 
@@ -684,7 +850,7 @@ mod tests {
 
         let mut read = Cursor::new(&buf);
         let decoder = Decoder::from(build_table_with_size(0));
-        let Decoded { fields, .. } = decoder.decode_header(&mut read).unwrap();
+        let Decoded { fields, .. } = decoder.decode_header(&mut read, u64::MAX).unwrap();
         assert_eq!(
             fields,
             &[HeaderField::new(b"foo".to_vec(), b"bar".to_vec())]
@@ -714,7 +880,7 @@ mod tests {
 
         let mut read = Cursor::new(&buf);
         let decoder = Decoder::from(build_table_with_size(4));
-        let Decoded { fields, .. } = decoder.decode_header(&mut read).unwrap();
+        let Decoded { fields, .. } = decoder.decode_header(&mut read, u64::MAX).unwrap();
         assert_eq!(fields, &[field(1), field(2), field(3), field(4)]);
     }
 
@@ -737,7 +903,7 @@ mod tests {
 
         let mut read = Cursor::new(&buf);
         let decoder = Decoder::from(build_table_with_size(max_entries + 10));
-        let Decoded { fields, .. } = decoder.decode_header(&mut read).expect("decode");
+        let Decoded { fields, .. } = decoder.decode_header(&mut read, u64::MAX).expect("decode");
         assert_eq!(fields, &[field(max_entries - 5)]);
 
         let mut buf = vec![];
@@ -755,7 +921,7 @@ mod tests {
 
         let mut read = Cursor::new(&buf);
         let decoder = Decoder::from(table);
-        let Decoded { fields, .. } = decoder.decode_header(&mut read).unwrap();
+        let Decoded { fields, .. } = decoder.decode_header(&mut read, u64::MAX).unwrap();
         assert_eq!(fields, &[field(max_entries + 6), field(max_entries + 10)]);
     }
 }
